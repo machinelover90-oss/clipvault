@@ -1,0 +1,265 @@
+"""
+AnyVid — Backend Media Extractor API (FastAPI + yt-dlp)
+-------------------------------------------------------
+Provides a lightweight, CORS-enabled REST API that accepts a video URL
+from the AnyVid frontend and returns direct downloadable MP4/MP3 stream metadata.
+
+Quick Start:
+    pip install fastapi uvicorn yt-dlp pydantic
+    python server.py
+"""
+
+import os
+import re
+from typing import List, Optional
+from urllib.parse import urlparse
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, HttpUrl
+import yt_dlp
+
+
+# Initialize FastAPI application
+app = FastAPI(
+    title="AnyVid Extractor API",
+    description="Resolves public video URLs into downloadable MP4 and audio stream links.",
+    version="2.4.0",
+)
+
+# Enable CORS so your Cloudflare Pages / Netlify / local index.html can call this API
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Request & Response Schemas
+# ---------------------------------------------------------------------------
+
+class ExtractRequest(BaseModel):
+    """Incoming payload sent by the AnyVid frontend."""
+    url: HttpUrl
+
+
+class FormatOption(BaseModel):
+    """Represents a single downloadable stream row in the AnyVid UI table."""
+    quality: str
+    format: str
+    size: str
+    downloadUrl: str
+
+
+class ExtractResponse(BaseModel):
+    """Structured metadata returned to the AnyVid frontend."""
+    title: str
+    platform: str
+    duration: str
+    thumbnail: str
+    url: str
+    formats: List[FormatOption]
+
+
+# ---------------------------------------------------------------------------
+# Helper Functions
+# ---------------------------------------------------------------------------
+
+def detect_platform_name(url_str: str) -> str:
+    """Identifies a clean display name from the source hostname."""
+    host = urlparse(url_str).netloc.lower()
+    if "youtube.com" in host or "youtu.be" in host:
+        return "YouTube"
+    if "tiktok.com" in host:
+        return "TikTok"
+    if "instagram.com" in host:
+        return "Instagram"
+    if "twitter.com" in host or "x.com" in host:
+        return "X / Twitter"
+    if "facebook.com" in host or "fb.watch" in host:
+        return "Facebook"
+    if "vimeo.com" in host:
+        return "Vimeo"
+    if "reddit.com" in host or "redd.it" in host:
+        return "Reddit"
+    return "Web Video"
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    """Converts raw duration in seconds into MM:SS or HH:MM:SS format."""
+    if not seconds or seconds <= 0:
+        return "Live / Stream"
+    total_seconds = int(seconds)
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def format_file_size(byte_count: Optional[int]) -> str:
+    """Formats file size in bytes into a human-readable MB/GB label."""
+    if not byte_count or byte_count <= 0:
+        return "Stream"
+    mb = byte_count / (1024 * 1024)
+    if mb >= 1024:
+        return f"{mb / 1024:.2f} GB"
+    return f"{mb:.1f} MB"
+
+
+def build_clean_formats(info: dict) -> List[FormatOption]:
+    """
+    Filters raw yt-dlp formats into clean, user-friendly MP4 video tiers
+    (1080p, 720p, 480p) plus an isolated audio track for the AnyVid table.
+    """
+    raw_formats = info.get("formats", [])
+    selected_videos = {}
+    best_audio = None
+
+    for fmt in raw_formats:
+        stream_url = fmt.get("url")
+        if not stream_url or not stream_url.startswith("http"):
+            continue
+
+        ext = (fmt.get("ext") or "").lower()
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        height = fmt.get("height") or 0
+        size_bytes = fmt.get("filesize") or fmt.get("filesize_approx")
+
+        # Collect progressive MP4 streams (both video + audio in a single file)
+        if ext == "mp4" and vcodec != "none" and acodec != "none" and height > 0:
+            if height >= 1080 and "1080p" not in selected_videos:
+                selected_videos["1080p"] = FormatOption(
+                    quality="1080p Full HD",
+                    format="MP4",
+                    size=format_file_size(size_bytes),
+                    downloadUrl=stream_url,
+                )
+            elif 720 <= height < 1080 and "720p" not in selected_videos:
+                selected_videos["720p"] = FormatOption(
+                    quality="720p HD",
+                    format="MP4",
+                    size=format_file_size(size_bytes),
+                    downloadUrl=stream_url,
+                )
+            elif 360 <= height < 720 and "480p" not in selected_videos:
+                selected_videos["480p"] = FormatOption(
+                    quality=f"{height}p SD",
+                    format="MP4",
+                    size=format_file_size(size_bytes),
+                    downloadUrl=stream_url,
+                )
+
+        # Collect highest bitrate audio-only stream
+        if vcodec == "none" and acodec != "none":
+            abr = fmt.get("abr") or 0
+            if best_audio is None or abr > best_audio["abr"]:
+                best_audio = {
+                    "abr": abr,
+                    "option": FormatOption(
+                        quality=f"{int(abr) if abr else 320}kbps Audio Only",
+                        format="MP3" if ext == "mp3" else ext.upper(),
+                        size=format_file_size(size_bytes),
+                        downloadUrl=stream_url,
+                    ),
+                }
+
+    # Assemble ordered output list
+    ordered_formats: List[FormatOption] = []
+    for tier in ("1080p", "720p", "480p"):
+        if tier in selected_videos:
+            ordered_formats.append(selected_videos[tier])
+
+    # Fallback if platform only exposes adaptive/non-standard streams
+    if not ordered_formats and info.get("url"):
+        ordered_formats.append(
+            FormatOption(
+                quality="Best Available HD",
+                format=(info.get("ext") or "MP4").upper(),
+                size=format_file_size(info.get("filesize") or info.get("filesize_approx")),
+                downloadUrl=info["url"],
+            )
+        )
+
+    if best_audio:
+        ordered_formats.append(best_audio["option"])
+
+    return ordered_formats
+
+
+# ---------------------------------------------------------------------------
+# API Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/")
+def root_status():
+    """Health-check route so you can confirm the API is running in a browser."""
+    return {
+        "service": "AnyVid Extractor API",
+        "status": "online",
+        "extract_endpoint": "POST /extract",
+    }
+
+
+@app.post("/extract", response_model=ExtractResponse)
+def extract_media(payload: ExtractRequest):
+    """
+    Accepts {"url": "..."} and extracts video metadata + direct stream links
+    using yt-dlp without downloading the file onto your server's disk.
+    """
+    target_url = str(payload.url).strip()
+
+    # Basic safety check against local/private network probing
+    if re.search(r"(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.)", target_url):
+        raise HTTPException(status_code=400, detail="Private or local URLs are not allowed.")
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "extract_flat": False,
+        "socket_timeout": 15,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+
+        if not info:
+            raise HTTPException(status_code=404, detail="No downloadable media found at this URL.")
+
+        formats = build_clean_formats(info)
+        if not formats:
+            raise HTTPException(
+                status_code=422,
+                detail="This video is private, DRM-protected, or has no public stream.",
+            )
+
+        return ExtractResponse(
+            title=info.get("title") or "Extracted Media Stream",
+            platform=detect_platform_name(target_url),
+            duration=format_duration(info.get("duration")),
+            thumbnail=info.get("thumbnail")
+            or "https://placehold.co/640x360/111114/71717a?text=Media+Stream",
+            url=target_url,
+            formats=formats,
+        )
+
+    except HTTPException:
+        raise
+    except yt_dlp.utils.DownloadError as exc:
+        raise HTTPException(status_code=400, detail=f"Extraction failed: {str(exc)[:180]}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Server error while resolving stream: {str(exc)[:160]}")
+
+
+if __name__ == "__main__":
+    # Uses the cloud host's PORT environment variable if present, otherwise 8000
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False)
