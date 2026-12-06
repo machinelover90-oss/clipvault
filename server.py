@@ -1,8 +1,8 @@
 """
-AnyVid — Backend Media Extractor API (FastAPI + yt-dlp)
+ClipVault — Backend Media Extractor API (FastAPI + yt-dlp)
 -------------------------------------------------------
 Provides a lightweight, CORS-enabled REST API that accepts a video URL
-from the AnyVid frontend and returns direct downloadable MP4/MP3 stream metadata.
+from the ClipVault frontend and returns direct downloadable MP4/MP3 stream metadata.
 
 Quick Start:
     pip install fastapi uvicorn yt-dlp pydantic
@@ -23,7 +23,7 @@ import yt_dlp
 
 # Initialize FastAPI application
 app = FastAPI(
-    title="AnyVid Extractor API",
+    title="ClipVault Extractor API",
     description="Resolves public video URLs into downloadable MP4 and audio stream links.",
     version="2.4.0",
 )
@@ -43,12 +43,12 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 class ExtractRequest(BaseModel):
-    """Incoming payload sent by the AnyVid frontend."""
+    """Incoming payload sent by the ClipVault frontend."""
     url: HttpUrl
 
 
 class FormatOption(BaseModel):
-    """Represents a single downloadable stream row in the AnyVid UI table."""
+    """Represents a single downloadable stream row in the ClipVault UI table."""
     quality: str
     format: str
     size: str
@@ -56,7 +56,7 @@ class FormatOption(BaseModel):
 
 
 class ExtractResponse(BaseModel):
-    """Structured metadata returned to the AnyVid frontend."""
+    """Structured metadata returned to the ClipVault frontend."""
     title: str
     platform: str
     duration: str
@@ -114,7 +114,7 @@ def format_file_size(byte_count: Optional[int]) -> str:
 def build_clean_formats(info: dict) -> List[FormatOption]:
     """
     Filters raw yt-dlp formats into clean, user-friendly MP4 video tiers
-    (1080p, 720p, 480p) plus an isolated audio track for the AnyVid table.
+    (1080p, 720p, 480p) plus an isolated audio track for the ClipVault table.
     """
     raw_formats = info.get("formats", [])
     selected_videos = {}
@@ -200,7 +200,7 @@ def build_clean_formats(info: dict) -> List[FormatOption]:
 def root_status():
     """Health-check route so you can confirm the API is running in a browser."""
     return {
-        "service": "AnyVid Extractor API",
+        "service": "ClipVault Extractor API",
         "status": "online",
         "extract_endpoint": "POST /extract",
     }
@@ -225,7 +225,23 @@ def extract_media(payload: ExtractRequest):
         "skip_download": True,
         "extract_flat": False,
         "socket_timeout": 15,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "ios", "tv_embedded"]
+            }
+        },
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        },
     }
+
+    # Optional: if YOUTUBE_COOKIES env var is set in Render, use it for bot-protected videos
+    cookies_env = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    if cookies_env:
+        cookie_path = "/tmp/yt_cookies.txt"
+        with open(cookie_path, "w", encoding="utf-8") as cf:
+            cf.write(cookies_env)
+        ydl_opts["cookiefile"] = cookie_path
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -254,7 +270,13 @@ def extract_media(payload: ExtractRequest):
     except HTTPException:
         raise
     except yt_dlp.utils.DownloadError as exc:
-        raise HTTPException(status_code=400, detail=f"Extraction failed: {str(exc)[:180]}")
+        err_msg = str(exc)
+        if "Sign in to confirm you're not a bot" in err_msg:
+            raise HTTPException(
+                status_code=422,
+                detail="YouTube blocked this cloud server IP. Add a YOUTUBE_COOKIES env var in Render or try TikTok/Vimeo/direct MP4 links.",
+            )
+        raise HTTPException(status_code=400, detail=f"Extraction failed: {err_msg[:180]}")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Server error while resolving stream: {str(exc)[:160]}")
 
