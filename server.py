@@ -11,11 +11,13 @@ Quick Start:
 
 import os
 import re
+import urllib.request
 from typing import List, Optional
 from urllib.parse import urlparse
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl
 import yt_dlp
@@ -114,10 +116,12 @@ def format_file_size(byte_count: Optional[int]) -> str:
 def build_clean_formats(info: dict) -> List[FormatOption]:
     """
     Filters raw yt-dlp formats into clean, user-friendly MP4 video tiers
-    (1080p, 720p, 480p) plus an isolated audio track for the ClipVault table.
+    (1080p, 720p, SD) plus an isolated audio track for the ClipVault table.
     """
     raw_formats = info.get("formats", [])
-    selected_videos = {}
+    progressive_videos = {}
+    adaptive_videos = {}
+    fallback_video = None
     best_audio = None
 
     for fmt in raw_formats:
@@ -125,32 +129,44 @@ def build_clean_formats(info: dict) -> List[FormatOption]:
         if not stream_url or not stream_url.startswith("http"):
             continue
 
-        ext = (fmt.get("ext") or "").lower()
+        ext = (fmt.get("ext") or "mp4").lower()
         vcodec = fmt.get("vcodec") or "none"
         acodec = fmt.get("acodec") or "none"
         height = fmt.get("height") or 0
         size_bytes = fmt.get("filesize") or fmt.get("filesize_approx")
 
-        # Collect progressive MP4 streams (both video + audio in a single file)
-        if ext == "mp4" and vcodec != "none" and acodec != "none" and height > 0:
-            if height >= 1080 and "1080p" not in selected_videos:
-                selected_videos["1080p"] = FormatOption(
-                    quality="1080p Full HD",
-                    format="MP4",
+        # Skip manifest/playlist formats that browsers cannot save directly as a file
+        protocol = (fmt.get("protocol") or "").lower()
+        if "m3u8" in protocol or "dash" in protocol or ext in ("mhtml", "jpg", "png", "webp"):
+            continue
+
+        if vcodec != "none":
+            has_audio = acodec != "none"
+            tier = None
+            label = None
+            if height >= 1080:
+                tier = "1080p"
+                label = "1080p Full HD"
+            elif height >= 720:
+                tier = "720p"
+                label = "720p HD"
+            elif height > 0:
+                tier = "sd"
+                label = f"{height}p SD"
+
+            target_map = progressive_videos if (ext == "mp4" and has_audio) else adaptive_videos
+            if tier and tier not in target_map:
+                target_map[tier] = FormatOption(
+                    quality=label if has_audio else f"{label} (Video Only)",
+                    format=ext.upper(),
                     size=format_file_size(size_bytes),
                     downloadUrl=stream_url,
                 )
-            elif 720 <= height < 1080 and "720p" not in selected_videos:
-                selected_videos["720p"] = FormatOption(
-                    quality="720p HD",
-                    format="MP4",
-                    size=format_file_size(size_bytes),
-                    downloadUrl=stream_url,
-                )
-            elif 360 <= height < 720 and "480p" not in selected_videos:
-                selected_videos["480p"] = FormatOption(
-                    quality=f"{height}p SD",
-                    format="MP4",
+
+            if fallback_video is None and ext in ("mp4", "webm", "mov"):
+                fallback_video = FormatOption(
+                    quality=f"{height}p Video" if height else "Best Available Video",
+                    format=ext.upper(),
                     size=format_file_size(size_bytes),
                     downloadUrl=stream_url,
                 )
@@ -163,19 +179,22 @@ def build_clean_formats(info: dict) -> List[FormatOption]:
                     "abr": abr,
                     "option": FormatOption(
                         quality=f"{int(abr) if abr else 320}kbps Audio Only",
-                        format="MP3" if ext == "mp3" else ext.upper(),
+                        format=ext.upper(),
                         size=format_file_size(size_bytes),
                         downloadUrl=stream_url,
                     ),
                 }
 
-    # Assemble ordered output list
     ordered_formats: List[FormatOption] = []
-    for tier in ("1080p", "720p", "480p"):
-        if tier in selected_videos:
-            ordered_formats.append(selected_videos[tier])
+    for tier in ("1080p", "720p", "sd"):
+        if tier in progressive_videos:
+            ordered_formats.append(progressive_videos[tier])
+        elif tier in adaptive_videos:
+            ordered_formats.append(adaptive_videos[tier])
 
-    # Fallback if platform only exposes adaptive/non-standard streams
+    if not ordered_formats and fallback_video:
+        ordered_formats.append(fallback_video)
+
     if not ordered_formats and info.get("url"):
         ordered_formats.append(
             FormatOption(
@@ -279,6 +298,56 @@ def extract_media(payload: ExtractRequest):
         raise HTTPException(status_code=400, detail=f"Extraction failed: {err_msg[:180]}")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Server error while resolving stream: {str(exc)[:160]}")
+
+
+
+
+@app.get("/download")
+def proxy_download(
+    url: str = Query(..., description="Direct media stream URL"),
+    filename: str = Query("clipvault_media.mp4", description="Download filename"),
+):
+    """
+    Streams the remote media file through the backend with Content-Disposition: attachment
+    so browsers save it directly without CORS errors or opening an inline player.
+    """
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Invalid stream URL.")
+    if re.search(r"(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.)", url):
+        raise HTTPException(status_code=400, detail="Private or local URLs are not allowed.")
+
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)[:100] or "clipvault_media.mp4"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        },
+    )
+    try:
+        upstream = urllib.request.urlopen(req, timeout=20)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream stream error: {str(exc)[:120]}")
+
+    content_type = upstream.headers.get("Content-Type", "application/octet-stream")
+    headers = {
+        "Content-Disposition": f'attachment; filename="{safe_name}"',
+        "Access-Control-Allow-Origin": "*",
+    }
+    content_length = upstream.headers.get("Content-Length")
+    if content_length:
+        headers["Content-Length"] = content_length
+
+    def iter_chunks():
+        try:
+            while True:
+                chunk = upstream.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            upstream.close()
+
+    return StreamingResponse(iter_chunks(), media_type=content_type, headers=headers)
 
 
 if __name__ == "__main__":
