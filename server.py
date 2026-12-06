@@ -11,6 +11,8 @@ Quick Start:
 
 import os
 import re
+import uuid
+import glob
 import urllib.request
 from typing import List, Optional
 from urllib.parse import urlparse
@@ -55,6 +57,7 @@ class FormatOption(BaseModel):
     format: str
     size: str
     downloadUrl: str
+    formatId: Optional[str] = None
 
 
 class ExtractResponse(BaseModel):
@@ -161,6 +164,7 @@ def build_clean_formats(info: dict) -> List[FormatOption]:
                     format=ext.upper(),
                     size=format_file_size(size_bytes),
                     downloadUrl=stream_url,
+                    formatId=fmt.get("format_id"),
                 )
 
             if fallback_video is None and ext in ("mp4", "webm", "mov"):
@@ -169,6 +173,7 @@ def build_clean_formats(info: dict) -> List[FormatOption]:
                     format=ext.upper(),
                     size=format_file_size(size_bytes),
                     downloadUrl=stream_url,
+                    formatId=fmt.get("format_id"),
                 )
 
         # Collect highest bitrate audio-only stream
@@ -182,6 +187,7 @@ def build_clean_formats(info: dict) -> List[FormatOption]:
                         format=ext.upper(),
                         size=format_file_size(size_bytes),
                         downloadUrl=stream_url,
+                        formatId=fmt.get("format_id"),
                     ),
                 }
 
@@ -304,23 +310,95 @@ def extract_media(payload: ExtractRequest):
 
 @app.get("/download")
 def proxy_download(
-    url: str = Query(..., description="Direct media stream URL"),
+    url: str = Query("", description="Direct media stream URL (fallback)"),
+    source_url: str = Query("", description="Original webpage URL for yt-dlp"),
+    format_id: str = Query("", description="yt-dlp format_id to download"),
     filename: str = Query("clipvault_media.mp4", description="Download filename"),
 ):
     """
-    Streams the remote media file through the backend with Content-Disposition: attachment
-    so browsers save it directly without CORS errors or opening an inline player.
+    Downloads the requested stream via yt-dlp (preserving platform cookies and headers
+    to prevent 403 Forbidden errors) and streams it to the browser as an attachment.
     """
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)[:100] or "clipvault_media.mp4"
+
+    if source_url and source_url.startswith(("http://", "https://")):
+        if re.search(r"(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.)", source_url):
+            raise HTTPException(status_code=400, detail="Private or local URLs are not allowed.")
+
+        job_id = uuid.uuid4().hex
+        out_tmpl = f"/tmp/cv_{job_id}.%(ext)s"
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "outtmpl": out_tmpl,
+            "socket_timeout": 20,
+            "extractor_args": {
+                "youtube": {"player_client": ["android", "ios", "tv_embedded"]}
+            },
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            },
+        }
+        if format_id:
+            ydl_opts["format"] = format_id
+
+        cookies_env = os.environ.get("YOUTUBE_COOKIES", "").strip()
+        if cookies_env:
+            cookie_path = "/tmp/yt_cookies.txt"
+            with open(cookie_path, "w", encoding="utf-8") as cf:
+                cf.write(cookies_env)
+            ydl_opts["cookiefile"] = cookie_path
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([source_url])
+        except Exception as exc:
+            for f in glob.glob(f"/tmp/cv_{job_id}.*"):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            raise HTTPException(status_code=502, detail=f"Download failed: {str(exc)[:140]}")
+
+        matches = glob.glob(f"/tmp/cv_{job_id}.*")
+        if not matches:
+            raise HTTPException(status_code=500, detail="Downloaded file not found on server.")
+        file_path = matches[0]
+        file_size = os.path.getsize(file_path)
+
+        def iter_file():
+            try:
+                with open(file_path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                try:
+                    os.remove(file_path)
+                except OSError:
+                    pass
+
+        headers = {
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Content-Length": str(file_size),
+            "Access-Control-Allow-Origin": "*",
+        }
+        return StreamingResponse(iter_file(), media_type="application/octet-stream", headers=headers)
+
+    # Fallback direct URL stream
     if not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Invalid stream URL.")
     if re.search(r"(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.)", url):
         raise HTTPException(status_code=400, detail="Private or local URLs are not allowed.")
 
-    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)[:100] or "clipvault_media.mp4"
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Referer": "https://www.tiktok.com/",
         },
     )
     try:
